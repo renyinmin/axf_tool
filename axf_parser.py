@@ -1,274 +1,290 @@
-#!/usr/bin/env python3
-import os
 import re
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import islice
+
+from elftools.dwarf.dwarf_expr import DWARFExprParser
 from elftools.elf.elffile import ELFFile
+
+
+_NAME = re.compile(r'[A-Za-z_$][\w$]*')
+_STEP = re.compile(r'\.([A-Za-z_$][\w$]*)|\[([0-9]+)\]')
+_QUALIFIERS = {'DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type', 'DW_TAG_restrict_type'}
+_RECORDS = {'DW_TAG_structure_type', 'DW_TAG_union_type', 'DW_TAG_class_type'}
+
+
+@dataclass(frozen=True)
+class Variable:
+    address: int
+    display_type: str | None
+    expandable: bool = False
+
 
 class AXFParser:
     def __init__(self, axf_path: str):
-        self.axf_path = axf_path
         self.symbols = {}
-        self.dwarf_info = None
-        self._load_file()
+        self._addresses = defaultdict(set)
+        self._variables = defaultdict(list)
+        self._members = {}
+        self._arrays = {}
+        with open(axf_path, 'rb') as stream:
+            elf = ELFFile(stream)
+            for section in elf.iter_sections():
+                if section.header['sh_type'] not in ('SHT_SYMTAB', 'SHT_DYNSYM'):
+                    continue
+                for symbol in section.iter_symbols():
+                    if (symbol.name and symbol['st_info']['type'] == 'STT_OBJECT'
+                            and symbol['st_shndx'] not in ('SHN_UNDEF', 'SHN_COMMON')):
+                        self._addresses[symbol.name].add(symbol['st_value'])
+                        self.symbols[symbol.name] = symbol['st_value']
+            self._names = sorted(self.symbols, key=str.casefold)
+            if elf.has_dwarf_info(strict=True):
+                dwarf = elf.get_dwarf_info()
+                for cu in dwarf.iter_CUs():
+                    for die in cu.iter_DIEs():
+                        if die.tag != 'DW_TAG_variable' or self._constant(die, 'DW_AT_declaration'):
+                            continue
+                        location = die.attributes.get('DW_AT_location')
+                        if location is None:
+                            continue
+                        declaration = die
+                        if 'DW_AT_specification' in die.attributes:
+                            declaration = die.get_DIE_from_attribute('DW_AT_specification')
+                        attr = die.attributes.get('DW_AT_name') or declaration.attributes.get('DW_AT_name')
+                        if attr:
+                            name = attr.value.decode(errors='replace')
+                            if name in self.symbols:
+                                self._variables[name].append((die, declaration))
 
-    def _load_file(self):
-        if not os.path.exists(self.axf_path): return
-        with open(self.axf_path, 'rb') as f:
-            elffile = ELFFile(f)
-            for section in elffile.iter_sections():
-                if section.header['sh_type'] in ('SHT_SYMTAB', 'SHT_DYNSYM'):
-                    for symbol in section.iter_symbols():
-                        if symbol['st_info']['type'] == 'STT_OBJECT':
-                            self.symbols[symbol.name] = symbol['st_value']
-            if elffile.has_dwarf_info():
-                self.dwarf_info = elffile.get_dwarf_info()
-
-    def get_variable_address(self, variable_path: str):
-        tokens = self._tokenize_path(variable_path)
-        if not tokens:
-            return None
-            
-        base_name = tokens[0]
-        if base_name not in self.symbols: 
-            return None
-        
-        current_addr = self.symbols[base_name]
-        if len(tokens) == 1 or not self.dwarf_info:
-            return current_addr
-
-        return self._resolve_dwarf_path(base_name, tokens[1:], current_addr)
-
-    def _tokenize_path(self, path):
-        tokens = []
-        i = 0
-        current = ""
-        
-        while i < len(path):
-            if path[i] == '.':
-                if current:
-                    tokens.append(current)
-                    current = ""
-                i += 1
-            elif path[i] == '[':
-                if current:
-                    tokens.append(current)
-                    current = ""
-                j = i + 1
-                while j < len(path) and path[j] != ']':
-                    j += 1
-                tokens.append(path[i:j+1])
-                i = j + 1
-            else:
-                current += path[i]
-                i += 1
-        
-        if current:
-            tokens.append(current)
-        
-        return tokens
-
-    def _resolve_dwarf_path(self, base_name, members, addr):
-        var_die, var_cu = self._find_variable_die(base_name)
-        if not var_die:
-            return addr
-
-        current_die = var_die
-        current_cu = var_cu
-
-        for member_name in members:
-            array_match = re.match(r'\[(\d+)\]', member_name)
-            if array_match:
-                index = int(array_match.group(1))
-                type_die, type_cu = self._get_type_die(current_die, current_cu)
-                if not type_die:
-                    return addr
-                
-                element_size = self._get_array_element_size(type_die, type_cu)
-                offset = index * element_size
-                addr += offset
-                
-                current_die = type_die
-                current_cu = type_cu
-            else:
-                type_die, type_cu = self._get_type_die(current_die, current_cu)
-                if not type_die:
-                    return addr
-
-                member_die = self._find_member_in_type(type_die, member_name)
-                if not member_die:
-                    return addr
-
-                offset = self._get_member_offset(member_die)
-                addr += offset
-
-                current_die = member_die
-                current_cu = type_cu
-
-        return addr
-
-    def _get_array_element_size(self, array_die, cu):
-        """获取数组元素大小"""
-        if array_die.tag != 'DW_TAG_array_type':
-            return self._get_type_size(array_die)
-        
-        element_type_die, element_cu = self._get_type_die(array_die, cu)
-        if not element_type_die:
-            return 0
-        
-        return self._get_type_size(element_type_die)
-
-    def _get_type_size(self, type_die):
-        """获取类型大小"""
-        if 'DW_AT_byte_size' in type_die.attributes:
-            return type_die.attributes['DW_AT_byte_size'].value
-        return 0
-
-    def _find_variable_die(self, name):
-        for cu in self.dwarf_info.iter_CUs():
-            for die in cu.iter_DIEs():
-                if die.tag == 'DW_TAG_variable':
-                    die_name = die.attributes.get('DW_AT_name')
-                    if die_name and die_name.value.decode(errors='ignore') == name:
-                        return die, cu
-        return None, None
-
-    def _get_type_die(self, die, cu):
-        if 'DW_AT_type' not in die.attributes:
-            return None, None
-
-        type_attr = die.attributes['DW_AT_type']
-        type_offset = type_attr.value
-        form = type_attr.form
-
-        print(f"[DEBUG] _get_type_die: offset={type_offset}, form={form}")
-
-        if form == 'DW_FORM_ref_addr':
-            search_offset = type_offset
-        elif cu:
-            search_offset = cu.cu_offset + type_offset
-        else:
-            search_offset = type_offset
-
-        print(f"[DEBUG] _get_type_die: search_offset={search_offset}, cu_offset={cu.cu_offset if cu else 'None'}")
-
-        for cu_iter in self.dwarf_info.iter_CUs():
-            try:
-                type_die = cu_iter.get_DIE_from_refaddr(search_offset)
-                if type_die:
-                    print(f"[DEBUG] _get_type_die: 找到类型 DIE, tag={type_die.tag}")
-                    while type_die and type_die.tag in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type', 'DW_TAG_pointer_type'):
-                        if 'DW_AT_type' not in type_die.attributes:
-                            return type_die, cu_iter
-                        next_attr = type_die.attributes['DW_AT_type']
-                        next_offset = next_attr.value
-                        next_form = next_attr.form
-                        
-                        if next_form == 'DW_FORM_ref_addr':
-                            next_search = next_offset
-                        else:
-                            next_search = cu_iter.cu_offset + next_offset
-                        
-                        try:
-                            type_die = cu_iter.get_DIE_from_refaddr(next_search)
-                        except:
-                            break
-                    
-                    return type_die, cu_iter
-            except Exception as e:
-                print(f"[DEBUG] _get_type_die: CU 查找异常: {e}")
-                continue
-
-        print(f"[DEBUG] _get_type_die: 未找到类型 DIE")
-        return None, None
-
-    def _find_member_in_type(self, type_die, member_name):
-        try:
-            for child in type_die.iter_children():
-                if child.tag == 'DW_TAG_member':
-                    name_attr = child.attributes.get('DW_AT_name')
-                    if name_attr:
-                        child_name = name_attr.value.decode(errors='ignore')
-                        print(f"[DEBUG]   发现成员: {child_name}")
-                        if child_name == member_name:
-                            return child
-        except Exception as e:
-            print(f"[DEBUG] iter_children 错误: {e}")
+    @staticmethod
+    def _constant(die, name):
+        attr = die.attributes.get(name)
+        if attr is not None and isinstance(attr.value, (int, bool)) and not attr.form.startswith('DW_FORM_ref'):
+            return attr.value
         return None
 
-    def _decode_uleb128(self, data):
-        result = 0
-        shift = 0
-        for byte in data:
-            result |= (byte & 0x7F) << shift
-            if (byte & 0x80) == 0:
-                break
-            shift += 7
-        return result
+    @staticmethod
+    def _type(die):
+        seen = set()
+        while die is not None and 'DW_AT_type' in die.attributes and die.offset not in seen:
+            seen.add(die.offset)
+            die = die.get_DIE_from_attribute('DW_AT_type')
+            if die.tag not in _QUALIFIERS:
+                return die
+        return None
 
-    def _get_member_offset(self, die):
-        offset_attr = die.attributes.get('DW_AT_data_member_location')
-        if not offset_attr:
+    @staticmethod
+    def _expression(die, name):
+        attr = die.attributes.get(name)
+        if attr is not None and isinstance(attr.value, (bytes, list, tuple)):
+            return DWARFExprParser(die.cu.structs).parse_expr(attr.value)
+        return []
+
+    def _root(self, name):
+        addresses = self._addresses.get(name)
+        if not addresses:
+            raise ValueError(f'变量不存在：{name}')
+        if len(addresses) != 1:
+            raise ValueError(f'变量名对应多个地址：{name}')
+        address = next(iter(addresses))
+        for die, declaration in self._variables.get(name, ()):
+            ops = self._expression(die, 'DW_AT_location')
+            if len(ops) != 1:
+                continue
+            op = ops[0]
+            if op.op_name == 'DW_OP_addr':
+                location = op.args[0]
+            elif op.op_name in ('DW_OP_addrx', 'DW_OP_GNU_addr_index'):
+                location = die.cu.dwarfinfo.get_addr(die.cu, op.args[0])
+            else:
+                continue
+            if location == address:
+                typed_die = die if 'DW_AT_type' in die.attributes else declaration
+                return address, self._type(typed_die)
+        return address, None
+
+    def _record_members(self, die):
+        if die.offset not in self._members:
+            members = {}
+            for child in die.iter_children():
+                name = child.attributes.get('DW_AT_name')
+                if child.tag == 'DW_TAG_member' and name is not None:
+                    members[name.value.decode(errors='replace')] = child
+            self._members[die.offset] = members
+        return self._members[die.offset]
+
+    def _member_offset(self, record, member):
+        if any(key in member.attributes for key in ('DW_AT_bit_size', 'DW_AT_bit_offset', 'DW_AT_data_bit_offset')):
+            raise ValueError('暂不支持位域')
+        offset = self._constant(member, 'DW_AT_data_member_location')
+        if offset is not None:
+            return offset
+        ops = self._expression(member, 'DW_AT_data_member_location')
+        if len(ops) == 1 and ops[0].op_name == 'DW_OP_plus_uconst':
+            return ops[0].args[0]
+        if len(ops) == 2 and ops[0].op_name == 'DW_OP_constu' and ops[1].op_name == 'DW_OP_plus':
+            return ops[0].args[0]
+        if record.tag == 'DW_TAG_union_type' and 'DW_AT_data_member_location' not in member.attributes:
             return 0
-        
-        val = offset_attr.value
-        print(f"[DEBUG] offset_attr value: {val}")
-        
-        if isinstance(val, int):
-            return val
-        elif isinstance(val, (list, tuple)):
-            if len(val) >= 2:
-                if val[0] == 0x23 or val[0] == 35:
-                    uleb_value = self._decode_uleb128(val[1:])
-                    print(f"[DEBUG] ULEB128 解码值: {uleb_value}")
-                    return uleb_value
-            return 0
-        else:
-            try:
-                return int(val)
-            except:
-                return 0
+        raise ValueError('无法解析成员偏移')
+
+    def _array(self, die):
+        if die.offset in self._arrays:
+            return self._arrays[die.offset]
+        if (self._constant(die, 'DW_AT_ordering') not in (None, 0)
+                or any(key in die.attributes for key in ('DW_AT_byte_stride', 'DW_AT_bit_stride'))):
+            raise ValueError('暂不支持此数组布局')
+        bounds = []
+        for child in die.iter_children():
+            if child.tag != 'DW_TAG_subrange_type':
+                continue
+            lower = self._constant(child, 'DW_AT_lower_bound')
+            count = self._constant(child, 'DW_AT_count')
+            upper = self._constant(child, 'DW_AT_upper_bound')
+            if (lower not in (None, 0) or ('DW_AT_lower_bound' in child.attributes and lower is None)
+                    or any(key in child.attributes for key in ('DW_AT_byte_stride', 'DW_AT_bit_stride'))):
+                raise ValueError('暂不支持此数组布局')
+            if count is None and upper is not None:
+                count = upper + 1
+            if count is None or count < 0:
+                raise ValueError('缺少数组长度信息')
+            bounds.append(count)
+        if not bounds:
+            raise ValueError('缺少数组维度信息')
+        element = self._type(die)
+        width = self._byte_size(element)
+        strides = []
+        for count in reversed(bounds):
+            strides.append(width)
+            width *= count
+        layout = element, tuple(zip(bounds, reversed(strides))), width
+        self._arrays[die.offset] = layout
+        return layout
+
+    def _byte_size(self, die):
+        if die is not None:
+            size = self._constant(die, 'DW_AT_byte_size')
+            if size is not None and size > 0:
+                return size
+            if die.tag == 'DW_TAG_array_type':
+                return self._array(die)[2]
+        raise ValueError('缺少元素字节大小')
+
+    def _locate(self, path):
+        root = _NAME.match(path)
+        if root is None:
+            raise ValueError('请输入变量路径')
+        address, die = self._root(root[0])
+        pos = root.end()
+        dimension = 0
+        while pos < len(path):
+            step = _STEP.match(path, pos)
+            if not step:
+                raise ValueError('变量路径尚未完成或格式错误')
+            if die is None:
+                raise ValueError('缺少 DWARF 类型信息')
+            member_name, index_text = step.groups()
+            if member_name is not None:
+                if die.tag not in _RECORDS:
+                    raise ValueError('该路径需要先指定数组下标，或当前类型没有成员')
+                member = self._record_members(die).get(member_name)
+                if member is None:
+                    raise ValueError(f'成员不存在：{member_name}')
+                address += self._member_offset(die, member)
+                die = self._type(member)
+            else:
+                if die.tag != 'DW_TAG_array_type':
+                    raise ValueError('当前类型不是数组')
+                element, dimensions, _ = self._array(die)
+                count, stride = dimensions[dimension]
+                index = int(index_text)
+                if index >= count:
+                    raise ValueError(f'数组下标越界：{index}，数组长度 {count}')
+                address += index * stride
+                dimension += 1
+                if dimension == len(dimensions):
+                    die, dimension = element, 0
+            pos = step.end()
+        return address, die, dimension
+
+    def resolve_variable(self, path):
+        address, die, _ = self._locate(path.strip())
+        if die is None:
+            return Variable(address, None)
+        if die.tag in _RECORDS or die.tag == 'DW_TAG_array_type':
+            return Variable(address, None, expandable=True)
+        if die.tag == 'DW_TAG_enumeration_type' and 'DW_AT_type' in die.attributes:
+            die = self._type(die) or die
+        size = self._constant(die, 'DW_AT_byte_size')
+        encoding = self._constant(die, 'DW_AT_encoding')
+        if size == 4 and encoding == 4:
+            return Variable(address, 'float')
+        if size in (1, 2, 4) and encoding in (2, 5, 6, 7, 8):
+            prefix = 'int' if encoding in (5, 6) else 'uint'
+            return Variable(address, f'{prefix}{size * 8}')
+        return Variable(address, None)
+
+    def complete(self, text, limit=30):
+        text = text.strip()
+        if not text or limit <= 0:
+            return []
+        if not any(sep in text for sep in '.['):
+            return self._match(self._names, text, limit)
+        split = max(text.rfind('.'), text.rfind('['))
+        parent, separator, query = text[:split], text[split], text[split + 1:]
+        try:
+            _, die, dimension = self._locate(parent)
+            if die is None:
+                return []
+            if separator == '.' and die.tag in _RECORDS:
+                return [f'{parent}.{name}' for name in self._match(self._record_members(die), query, limit)]
+            if separator == '[' and die.tag == 'DW_TAG_array_type':
+                _, dimensions, _ = self._array(die)
+                count, _ = dimensions[dimension]
+                return [f'{parent}[{index}]' for index in islice(self._indices(query, count), limit)]
+        except ValueError:
+            pass
+        return []
+
+    @staticmethod
+    def _match(names, query, limit):
+        prefix, contains = [], []
+        query = query.casefold()
+        for name in names:
+            folded = name.casefold()
+            if folded.startswith(query):
+                prefix.append(name)
+                if len(prefix) == limit:
+                    break
+            elif query in folded and len(contains) < limit:
+                contains.append(name)
+        return (prefix + contains)[:limit]
+
+    @staticmethod
+    def _indices(query, count):
+        if not query:
+            yield from range(count)
+        elif re.fullmatch(r'[0-9]+', query) and len(query) <= len(str(count)):
+            first = int(query)
+            if first < count:
+                yield first
+            if first and not query.startswith('0'):
+                start, stop = first * 10, (first + 1) * 10
+                while start < count:
+                    yield from range(start, min(stop, count))
+                    start, stop = start * 10, stop * 10
+
+    def get_variable_address(self, variable_path: str):
+        try:
+            return self.resolve_variable(variable_path).address
+        except ValueError:
+            return None
 
     def list_global_variables(self):
         return self.symbols
 
     def infer_variable_type(self, variable_path: str):
-        """根据变量名推断数据类型"""
-        var_name = variable_path.split('.')[-1].lower()
-        
-        # 根据变量名模式推断类型
-        type_patterns = {
-            'voltage': 'uint16',
-            'current': 'int16',
-            'temperature': 'int16',
-            'soc': 'uint8',
-            'capacity': 'uint16',
-            'cycle': 'uint16',
-            'status': 'uint8',
-            'state': 'uint8',
-            'flag': 'uint8',
-            'enable': 'uint8',
-            'disable': 'uint8',
-            'mode': 'uint8',
-            'count': 'uint16',
-            'index': 'uint16',
-            'id': 'uint16',
-            'year': 'uint16',
-            'month': 'uint8',
-            'day': 'uint8',
-            'hour': 'uint8',
-            'minute': 'uint8',
-            'second': 'uint8',
-            'value': 'int16',
-            'data': 'uint16',
-            'param': 'uint16',
-            'offset': 'uint16',
-            'size': 'uint16',
-            'length': 'uint16',
-            'time': 'uint32',
-            'timestamp': 'uint32',
-        }
-        
-        for pattern, type_name in type_patterns.items():
-            if pattern in var_name:
-                return type_name
-        
-        return 'hex'  # 默认返回hex
+        try:
+            return self.resolve_variable(variable_path).display_type or 'hex'
+        except ValueError:
+            return 'hex'

@@ -75,10 +75,10 @@ class FixedModbusGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Modbus AXF工具")
-        self.root.geometry("800x700")
+        self.root.geometry("800x780")
 
         # 设置最小大小
-        self.root.minsize(600, 400)
+        self.root.minsize(600, 700)
 
         # 设置窗口图标
         try:
@@ -99,10 +99,8 @@ class FixedModbusGUI:
         self.modbus_client = None
         self._packets = []
 
-        # 数据曲线窗口状态
-        self._curve_win = None
+        # 数据曲线状态
         self._curve_canvas = None
-        self._curve_checks = []
         self._curve_info_var = tk.StringVar(value="暂无数据")
         self._curve_visible = [tk.BooleanVar(value=True) for _ in range(4)]
         self._curve_colors = ["#2196F3", "#F44336", "#4CAF50", "#FF9800"]
@@ -304,7 +302,7 @@ class FixedModbusGUI:
 
         # ========== 3. 批量读写 ==========
         batch_frame = ttk.LabelFrame(main_frame, text="📊 批量读写（4组数据）", padding=(12, 8))
-        batch_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        batch_frame.pack(fill=tk.X, pady=(0, 8))
 
         # 4组数据，每行一组
         self.batch_vars = [tk.StringVar() for _ in range(4)]
@@ -313,6 +311,9 @@ class FixedModbusGUI:
         self.batch_values = [tk.StringVar() for _ in range(4)]
         self.batch_raw_values = [None for _ in range(4)]  # 保存原始数据用于类型转换
         self.batch_var_combos = []
+        self.batch_resolved = [None] * 4
+        self._suggestion_row = None
+        self._suggestion_popup = None
 
         # 表头样式
         header_font = ("", 9, "bold")
@@ -344,7 +345,14 @@ class FixedModbusGUI:
             var_combo.grid(row=i + 1, column=1, padx=1, pady=1)
             var_combo['values'] = self.config.get("variable_history", [])
             var_combo.bind('<<ComboboxSelected>>', lambda e, idx=i: self._on_batch_var_selected(e, idx))
+            var_combo.bind('<Return>', lambda e, idx=i: self._confirm_batch_input(idx))
+            var_combo.bind('<FocusOut>', lambda e, idx=i: self.root.after_idle(self._finish_batch_input, idx))
+            var_combo.bind('<Down>', lambda e, idx=i: self._move_suggestion(idx, 1))
+            var_combo.bind('<Up>', lambda e, idx=i: self._move_suggestion(idx, -1))
+            var_combo.bind('<Escape>', lambda e: self._hide_suggestions())
+            var_combo.bind('<ButtonPress-1>', self._hide_suggestions_on_arrow)
             self.batch_var_combos.append(var_combo)
+            self.batch_vars[i].trace_add('write', lambda *args, idx=i: self._batch_input_changed(idx))
 
             # 地址显示
             addr_entry = ttk.Entry(batch_frame, textvariable=self.batch_addresses[i], width=14, state="readonly")
@@ -378,9 +386,6 @@ class FixedModbusGUI:
         batch_clear_btn = _styled_btn(batch_btn_frame, "🗑 清空", "#FF9800", "#F57C00", self._batch_clear)
         batch_clear_btn.pack(side=tk.LEFT, padx=5)
 
-        curve_btn = _styled_btn(batch_btn_frame, "📈 曲线", "#9C27B0", "#7B1FA2", self._open_curve_window)
-        curve_btn.pack(side=tk.LEFT, padx=5)
-
         # 自动读取控制
         auto_read_frame = ttk.Frame(batch_btn_frame)
         auto_read_frame.pack(side=tk.RIGHT, padx=5)
@@ -405,10 +410,16 @@ class FixedModbusGUI:
         self._auto_read_running = False
 
         # ========== 4. 结果 ==========
-        result_frame = ttk.LabelFrame(main_frame, text="📋 结果", padding=(12, 8))
-        result_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        self._results_tabs = ttk.Notebook(main_frame)
+        self._results_tabs.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        self._curve_tab = ttk.Frame(self._results_tabs)
+        result_frame = ttk.Frame(self._results_tabs, padding=(8, 6))
+        self._results_tabs.add(self._curve_tab, text="曲线")
+        self._results_tabs.add(result_frame, text="通信日志")
+        self._create_curve_tab(self._curve_tab)
+        self._results_tabs.bind("<<NotebookTabChanged>>", lambda _: self._schedule_curve_redraw())
 
-        self.result_text = scrolledtext.ScrolledText(result_frame, height=20,
+        self.result_text = scrolledtext.ScrolledText(result_frame, height=8,
                                                      font=("Consolas", 9),
                                                      bg="#FAFAFA", fg="#212121",
                                                      insertbackground="#212121",
@@ -420,7 +431,7 @@ class FixedModbusGUI:
 
         # ========== 5. 状态栏 ==========
         status_frame = tk.Frame(main_frame, bg="#37474F", height=28)
-        status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+        status_frame.pack(side=tk.BOTTOM, fill=tk.X, before=self._results_tabs)
         status_frame.pack_propagate(False)
 
         self.status_var = tk.StringVar(value="就绪")
@@ -521,6 +532,10 @@ class FixedModbusGUI:
     def _axf_loaded(self, parser, filename, vars_count):
         """AXF文件加载完成"""
         self.axf_parser = parser
+        self._hide_suggestions()
+        for idx in range(len(self.batch_vars)):
+            self.batch_resolved[idx] = None
+            self._clear_batch_result(idx)
         self.result_text.insert(tk.END, f"已加载: {os.path.basename(filename)}\n")
         self.result_text.insert(tk.END, f"找到 {vars_count} 个全局变量\n")
         self.result_text.insert(tk.END, "="*50 + "\n")
@@ -544,18 +559,135 @@ class FixedModbusGUI:
         self._log_result(packet_info)
 
     def _on_batch_var_selected(self, event, idx):
-        """批量变量下拉框选择事件"""
-        selected = self.batch_var_combos[idx].get()
-        
-        if selected and self.axf_parser:
-            # 解析地址
-            address = self.axf_parser.get_variable_address(selected)
-            if address is not None:
-                self.batch_addresses[idx].set(f"0x{address:08X}")
-            else:
-                self.batch_addresses[idx].set("0x00000000")
+        self._hide_suggestions()
+        self._resolve_batch_input(idx)
 
-    def _batch_read(self):
+    def _clear_batch_result(self, idx):
+        self.batch_addresses[idx].set('')
+        self.batch_values[idx].set('')
+        self.batch_raw_values[idx] = None
+
+    def _batch_input_changed(self, idx):
+        confirmed = self.batch_resolved[idx]
+        if confirmed is not None and self.batch_vars[idx].get().strip() != confirmed[0]:
+            self._clear_batch_result(idx)
+        self.root.after_idle(self._show_suggestions, idx)
+        self._schedule_curve_redraw()
+
+    def _show_suggestions(self, idx):
+        combo = self.batch_var_combos[idx]
+        if self.root.focus_get() != combo or self.axf_parser is None:
+            return
+        text = self.batch_vars[idx].get().strip()
+        confirmed = self.batch_resolved[idx]
+        if confirmed and text == confirmed[0]:
+            self._hide_suggestions()
+            return
+        options = [path for path in self.axf_parser.complete(text) if path != text]
+        if not options:
+            self._hide_suggestions()
+            return
+        if self._suggestion_popup is None:
+            self._suggestion_popup = tk.Toplevel(self.root, takefocus=False)
+            self._suggestion_popup.withdraw()
+            self._suggestion_popup.overrideredirect(True)
+            self._suggestion_popup.transient(self.root)
+            self._suggestions = tk.Listbox(self._suggestion_popup, exportselection=False, takefocus=False)
+            scrollbar = ttk.Scrollbar(self._suggestion_popup, command=self._suggestions.yview)
+            self._suggestions.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side='right', fill='y')
+            self._suggestions.pack(side='left', fill='both', expand=True)
+            self._suggestions.bind('<ButtonPress-1>', self._choose_suggestion)
+        self._suggestion_row = idx
+        self._suggestions.delete(0, tk.END)
+        self._suggestions.insert(tk.END, *options)
+        self._suggestions.configure(height=min(len(options), 8))
+        popup = self._suggestion_popup
+        popup.update_idletasks()
+        y = combo.winfo_rooty() + combo.winfo_height()
+        if y + popup.winfo_reqheight() > combo.winfo_screenheight():
+            y = combo.winfo_rooty() - popup.winfo_reqheight()
+        popup.geometry(f'{max(combo.winfo_width(), popup.winfo_reqwidth())}x{popup.winfo_reqheight()}+{combo.winfo_rootx()}+{y}')
+        popup.deiconify()
+        popup.lift()
+
+    def _hide_suggestions(self):
+        if self._suggestion_row is not None:
+            self._suggestion_row = None
+            self._suggestion_popup.withdraw()
+            return 'break'
+
+    def _hide_suggestions_on_arrow(self, event):
+        if event.widget.identify(event.x, event.y) == 'downarrow':
+            self._hide_suggestions()
+
+    def _move_suggestion(self, idx, direction):
+        if self._suggestion_row != idx:
+            return None
+        selected = self._suggestions.curselection()
+        target = selected[0] + direction if selected else (0 if direction > 0 else self._suggestions.size() - 1)
+        target = max(0, min(target, self._suggestions.size() - 1))
+        self._suggestions.selection_clear(0, tk.END)
+        self._suggestions.selection_set(target)
+        self._suggestions.see(target)
+        return 'break'
+
+    def _choose_suggestion(self, event):
+        idx = self._suggestion_row
+        if idx is not None:
+            self._apply_suggestion(idx, self._suggestions.nearest(event.y))
+        return 'break'
+
+    def _apply_suggestion(self, idx, option):
+        path = self._suggestions.get(option)
+        self._hide_suggestions()
+        self.batch_vars[idx].set(path)
+        self.batch_var_combos[idx].icursor(tk.END)
+        self._resolve_batch_input(idx)
+
+    def _confirm_batch_input(self, idx):
+        selected = self._suggestions.curselection() if self._suggestion_row == idx else ()
+        if selected:
+            self._apply_suggestion(idx, selected[0])
+        else:
+            self._hide_suggestions()
+            self._resolve_batch_input(idx)
+        return 'break'
+
+    def _finish_batch_input(self, idx):
+        # 原生历史下拉框展开时也可能触发失焦。
+        combo = self.batch_var_combos[idx]
+        if self.root.focus_get() == combo or combo.instate(['pressed']):
+            return
+        if self._suggestion_row == idx:
+            self._hide_suggestions()
+        self._resolve_batch_input(idx)
+
+    def _resolve_batch_input(self, idx):
+        path = self.batch_vars[idx].get().strip()
+        if self.axf_parser is None or not path:
+            self.batch_resolved[idx] = None
+            return None
+        confirmed = self.batch_resolved[idx]
+        if confirmed is not None and path == confirmed[0]:
+            self.batch_addresses[idx].set(f'0x{confirmed[1]:08X}')
+            return confirmed[1]
+        try:
+            variable = self.axf_parser.resolve_variable(path)
+            if variable.expandable:
+                raise ValueError('请继续输入结构体成员或数组下标')
+        except ValueError as error:
+            self._clear_batch_result(idx)
+            self._update_status(f'第{idx+1}行: {error}')
+            return None
+        self.batch_resolved[idx] = path, variable.address
+        self.batch_addresses[idx].set(f'0x{variable.address:08X}')
+        if variable.display_type is not None:
+            self.batch_types[idx].set(variable.display_type)
+        self._update_status(f'第{idx+1}行: 已确认变量 {path}')
+        return variable.address
+
+    def _batch_read(self, automatic=False):
         """批量读取"""
         if not self.axf_parser:
             messagebox.showwarning("警告", "请先加载AXF文件")
@@ -575,48 +707,46 @@ class FixedModbusGUI:
             {"write": 43513, "read": 43521}   # 第4组
         ]
 
+        parser = self.axf_parser
+        client = self.modbus_client
+        if not automatic:
+            for i in range(len(self.batch_vars)):
+                self._resolve_batch_input(i)
+        rows = [
+            row if row and row[0] == self.batch_vars[i].get().strip() else None
+            for i, row in enumerate(self.batch_resolved)
+        ]
+        if not any(rows):
+            return
+        all_addresses = [row[1] if row else 0 for row in rows]
+        all_types = [value.get() for value in self.batch_types]
+        all_write_addrs = [group['write'] for group in group_addresses]
+        all_read_addrs = [group['read'] for group in group_addresses]
+        for row in rows:
+            if row:
+                self._add_to_history(row[0])
+
+        def apply_result(idx, value, raw_value=None):
+            row = rows[idx]
+            if (self.axf_parser is not parser or self.batch_resolved[idx] is not row
+                    or self.batch_vars[idx].get().strip() != row[0]):
+                return
+            if raw_value is None:
+                self._update_batch_value(idx, value)
+            else:
+                current_type = self.batch_types[idx].get()
+                if current_type != all_types[idx]:
+                    value = self._convert_raw_value(raw_value, current_type)
+                self._update_batch_value_with_raw(idx, value, raw_value)
+
         def batch_read_thread():
-            self._queue_update(self._log_result, "开始批量读取...")
-            self._queue_update(self._log_result, "="*50)
-            
-            # 先获取所有地址
-            addresses = []
-            for i in range(4):
-                var_path = self.batch_vars[i].get().strip()
-                if not var_path:
-                    # 未选择变量，地址设为0
-                    addresses.append(0)
-                    self._queue_update(self.batch_addresses[i].set, "0x00000000")
-                else:
-                    address = self.axf_parser.get_variable_address(var_path)
-                    if address is not None:
-                        addresses.append(address)
-                        self._queue_update(self.batch_addresses[i].set, f"0x{address:08X}")
-                        # 添加到历史记录
-                        self._queue_update(self._add_to_history, var_path)
-                    else:
-                        # 未找到变量，地址设为0
-                        addresses.append(0)
-                        self._queue_update(self.batch_addresses[i].set, "0x00000000")
-
-            # 准备批量读取参数（始终传递4组地址，未选择的变量地址为0）
-            all_addresses = addresses
-            all_types = []
-            all_write_addrs = []
-            all_read_addrs = []
-
-            for i in range(4):
-                all_types.append(self.batch_types[i].get())
-                all_write_addrs.append(group_addresses[i]["write"])
-                all_read_addrs.append(group_addresses[i]["read"])
-
             # 批量读取
             now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
             self._queue_update(self._log_result, f"[{now}] 开始批量读取...")
             self._queue_update(self._log_result, "="*50)
 
             try:
-                results = self.modbus_client.batch_read_memory(
+                results = client.batch_read_memory(
                     all_addresses, all_types, all_write_addrs, all_read_addrs, return_raw=True
                 )
 
@@ -626,29 +756,30 @@ class FixedModbusGUI:
 
                 # 更新结果
                 for i, result in enumerate(results):
-                    var_path = self.batch_vars[i].get().strip()
-                    if not var_path:
+                    if rows[i] is None:
                         continue
+                    var_path = rows[i][0]
 
                     if result is not None:
                         value, raw_value = result
-                        self._queue_update(self._update_batch_value_with_raw, i, value, raw_value)
+                        self._queue_update(apply_result, i, value, raw_value)
                         self._queue_update(self._update_status, f"组{i+1}读取成功: {value}")
                         now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
                         self._queue_update(self._log_result, f"[{now}] [{var_path}] 结果: {value} (原始值: 0x{raw_value:08X})")
                     else:
-                        offline_suffix = "（offline）" if self.modbus_client.ws_client._device_offline else ""
-                        self._queue_update(self._update_batch_value, i, "读取失败")
+                        offline = getattr(getattr(client, 'ws_client', None), '_device_offline', False)
+                        offline_suffix = "（offline）" if offline else ""
+                        self._queue_update(apply_result, i, "读取失败")
                         now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
                         self._queue_update(self._log_result, f"[{now}] [{var_path}] 结果: 读取失败{offline_suffix}")
 
             except Exception as e:
                 self._queue_update(self._log_result, f"批量读取错误: {e}")
-                for i in range(4):
-                    var_path = self.batch_vars[i].get().strip()
-                    if not var_path:
+                for i, row in enumerate(rows):
+                    if row is None:
                         continue
-                    self._queue_update(self._update_batch_value, i, f"错误: {str(e)}")
+                    var_path = row[0]
+                    self._queue_update(apply_result, i, f"错误: {str(e)}")
                     self._queue_update(self._update_status, f"组{i+1}读取错误: {e}")
                     now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
                     self._queue_update(self._log_result, f"[{now}] [{var_path}] 错误: {e}")
@@ -672,6 +803,7 @@ class FixedModbusGUI:
 
     def _on_type_selected(self, event, idx):
         """类型下拉框选择事件"""
+        self._schedule_curve_redraw()
         raw_value = self.batch_raw_values[idx]
         if raw_value is None:
             return
@@ -724,13 +856,11 @@ class FixedModbusGUI:
 
     def _batch_clear(self):
         """清空批量读取区域"""
+        self._hide_suggestions()
         for i in range(4):
+            self.batch_resolved[i] = None
             self.batch_vars[i].set("")
-            self.batch_addresses[i].set("")
-            self.batch_values[i].set("")
-            self.batch_raw_values[i] = None
-            if i < len(self.batch_var_combos):
-                self.batch_var_combos[i].set("")
+            self._clear_batch_result(i)
         
         self._update_status("已清空")
         self._log_result("批量读取区域已清空")
@@ -782,7 +912,7 @@ class FixedModbusGUI:
         if not self._auto_read_running:
             return
         
-        self._batch_read()
+        self._batch_read(automatic=True)
         
         interval_str = self.auto_read_interval_var.get()
         interval_ms = self._parse_interval(interval_str)
@@ -808,86 +938,44 @@ class FixedModbusGUI:
 
     # ==================== 数据曲线 ====================
 
-    def _open_curve_window(self):
-        """打开/前置数据曲线窗口"""
-        if self._curve_win is not None and self._curve_win.winfo_exists():
-            self._curve_win.deiconify()
-            self._curve_win.lift()
-            self._schedule_curve_redraw()
-            return
+    def _create_curve_tab(self, parent):
+        toolbar = ttk.Frame(parent, padding=(8, 5))
+        toolbar.pack(fill=tk.X)
+        ttk.Button(toolbar, text="清空曲线", command=self._clear_curve_data).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="显示全部", command=self._reset_curve_view).pack(side=tk.RIGHT, padx=(0, 6))
+        ttk.Label(toolbar, text="滚轮缩放 · 拖动平移 · 单击读数").pack(side=tk.LEFT)
 
-        win = tk.Toplevel(self.root)
-        self._curve_win = win
-        win.title("数据曲线")
-        win.geometry("820x520")
-        win.minsize(520, 340)
-        win.configure(bg="#FAFAFA")
+        readout = ttk.Label(parent, textvariable=self._curve_info_var, anchor=tk.W, padding=(8, 4))
+        readout.pack(side=tk.BOTTOM, fill=tk.X)
 
-        # 顶部：组勾选
-        top = tk.Frame(win, bg="#FAFAFA")
-        top.pack(fill=tk.X, padx=10, pady=(10, 4))
-
-        tk.Label(top, text="显示:", bg="#FAFAFA", font=("", 9)).pack(side=tk.LEFT, padx=(0, 6))
-
-        self._curve_checks = []
+        plot = ttk.Frame(parent, padding=(8, 0, 8, 0))
+        plot.pack(fill=tk.BOTH, expand=True)
+        series = tk.Frame(plot, bg="#F3F6FA", width=108)
+        series.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8))
+        series.pack_propagate(False)
+        tk.Label(series, text="显示变量", bg="#F3F6FA", fg="#546E7A", anchor=tk.W).pack(fill=tk.X, padx=6, pady=(4, 2))
         for i in range(4):
+            row = tk.Frame(series, bg="#F3F6FA")
+            row.pack(fill=tk.X, padx=6, pady=1)
+            tk.Frame(row, width=3, bg=self._curve_colors[i]).pack(side=tk.LEFT, fill=tk.Y, pady=3)
             chk = tk.Checkbutton(
-                top, text=f"组{i + 1}", variable=self._curve_visible[i],
-                bg="#FAFAFA", fg=self._curve_colors[i],
-                activebackground="#FAFAFA", activeforeground=self._curve_colors[i],
-                selectcolor="#FFFFFF", font=("", 9),
+                row, text=f"变量{i + 1}", variable=self._curve_visible[i],
+                bg="#F3F6FA", fg="#172B43", activebackground="#F3F6FA",
+                selectcolor="#FFFFFF", font=("Consolas", 9),
+                anchor=tk.W, justify=tk.LEFT,
+                highlightthickness=0, padx=1, pady=1,
                 command=self._schedule_curve_redraw, cursor="hand2"
             )
-            chk.pack(side=tk.LEFT, padx=4)
-            self._curve_checks.append(chk)
+            chk.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
 
-        # 中部：画布
-        self._curve_canvas = tk.Canvas(win, bg="#FFFFFF", highlightthickness=1,
+        self._curve_canvas = tk.Canvas(plot, bg="#FFFFFF", height=160, highlightthickness=1,
                                        highlightbackground="#CFD8DC")
-        self._curve_canvas.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        self._curve_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self._curve_canvas.bind("<Configure>", lambda e: self._schedule_curve_redraw())
         self._curve_canvas.bind("<MouseWheel>", self._on_curve_zoom)
         self._curve_canvas.bind("<Button-1>", self._on_curve_press)
         self._curve_canvas.bind("<B1-Motion>", self._on_curve_drag)
         self._curve_canvas.bind("<ButtonRelease-1>", self._on_curve_release)
-        tk.Label(win, text="滚轮缩放时间轴 · 左键拖动平移 · 单击查看数值",
-                 bg="#FAFAFA", fg="#78909C", font=("", 8)).pack()
-        tk.Button(top, text="显示全部", command=self._reset_curve_view,
-                  cursor="hand2").pack(side=tk.RIGHT)
-
-        # 底部：信息 + 操作
-        bottom = tk.Frame(win, bg="#FAFAFA")
-        bottom.pack(fill=tk.X, padx=10, pady=(4, 10))
-
-        tk.Label(bottom, textvariable=self._curve_info_var, bg="#FAFAFA",
-                 fg="#546E7A", font=("", 8), anchor=tk.W).pack(side=tk.LEFT)
-
-        clear_btn = tk.Button(bottom, text="🗑 清空数据", bg="#FF9800", fg="white",
-                              activebackground="#F57C00", activeforeground="white",
-                              relief=tk.FLAT, bd=0, padx=12, pady=3,
-                              font=("", 9, "bold"), cursor="hand2",
-                              command=self._clear_curve_data)
-        clear_btn.pack(side=tk.RIGHT)
-
-        win.protocol("WM_DELETE_WINDOW", self._close_curve_window)
-        # 等布局完成后再重绘，此时 winfo_width 才有真实值
-        win.after(60, self._schedule_curve_redraw)
-
-    def _close_curve_window(self):
-        """关闭曲线窗口并清理定时器"""
-        if self._curve_redraw_job is not None:
-            self.root.after_cancel(self._curve_redraw_job)
-            self._curve_redraw_job = None
-        self._curve_canvas = None
-        self._curve_checks = []
-        self._curve_geom = None
-        self._curve_drag = None
-        if self._curve_win is not None:
-            try:
-                self._curve_win.destroy()
-            except tk.TclError:
-                pass
-            self._curve_win = None
 
     def _clear_curve_data(self):
         """清空曲线数据"""
@@ -965,7 +1053,8 @@ class FixedModbusGUI:
 
     def _schedule_curve_redraw(self):
         """合并重绘请求，避免高频读取时反复刷新"""
-        if self._curve_win is None or self._curve_redraw_job is not None:
+        if (self._curve_canvas is None or self._curve_redraw_job is not None
+                or self._results_tabs.select() != str(self._curve_tab)):
             return
         self._curve_redraw_job = self.root.after(100, self._do_curve_redraw)
 
@@ -986,7 +1075,7 @@ class FixedModbusGUI:
     def _redraw_curve(self):
         """绘制曲线"""
         canvas = self._curve_canvas
-        if canvas is None or self._curve_win is None:
+        if canvas is None or self._results_tabs.select() != str(self._curve_tab):
             return
 
         canvas.delete("all")
@@ -994,13 +1083,6 @@ class FixedModbusGUI:
         h = canvas.winfo_height()
         if w <= 1 or h <= 1:
             return
-
-        # 勾选框上同步显示变量名
-        for i, chk in enumerate(self._curve_checks):
-            name = self.batch_vars[i].get().strip()
-            if len(name) > 18:
-                name = "…" + name[-17:]
-            chk.config(text=f"组{i + 1} {name}" if name else f"组{i + 1}")
 
         ml, mr, mt, mb = 66, 14, 16, 30
         x0, y0, x1, y1 = ml, mt, w - mr, h - mb
@@ -1276,6 +1358,10 @@ class FixedModbusGUI:
         if not var_path:
             messagebox.showwarning("警告", f"第{idx+1}行: 请先选择变量")
             return
+        parser = self.axf_parser
+        address = self._resolve_batch_input(idx)
+        if address is None:
+            return
 
         value_str = self.batch_values[idx].get().strip()
         if not value_str:
@@ -1331,17 +1417,12 @@ class FixedModbusGUI:
 
         if not self._confirm_write(var_path, display_type, detail):
             return
+        if self.axf_parser is not parser or self.batch_vars[idx].get().strip() != var_path:
+            return
 
         self._packets = []
 
         def write_thread():
-            # 解析地址
-            address = self.axf_parser.get_variable_address(var_path)
-            if address is None:
-                self._queue_update(self._log_result, f"第{idx+1}行: 变量地址未找到")
-                return
-
-            self._queue_update(self.batch_addresses[idx].set, f"0x{address:08X}")
             self._queue_update(self._add_to_history, var_path)
             self._queue_update(self._log_result, f"第{idx+1}行 写入: {var_path} = {value_str}")
             self._queue_update(self._update_status, f"第{idx+1}行 正在写入...")
@@ -1631,7 +1712,8 @@ class FixedModbusGUI:
     def on_closing(self):
         """窗口关闭事件"""
         self._stop_auto_read()
-        self._close_curve_window()
+        if self._curve_redraw_job is not None:
+            self.root.after_cancel(self._curve_redraw_job)
         if self.modbus_client and hasattr(self.modbus_client, 'connected'):
             self.modbus_client.disconnect()
         try:

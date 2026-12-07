@@ -2,11 +2,20 @@
 
 block_cipher = None
 
+from pathlib import Path
+import ssl
+
+datas = [('fox.ico', '.')]
+# 部分 Python 运行环境的 SSL 模块依赖此文件，冻结后需放在 ssl 模块旁。
+ssl_policy = Path(ssl.__file__).with_name('codex-rejected-cas.pem')
+if ssl_policy.is_file():
+    datas.append((str(ssl_policy), '.'))
+
 a = Analysis(
     ['main_simple.py'],
     pathex=[],
     binaries=[],
-    datas=[('fox.ico', '.')],
+    datas=datas,
     hiddenimports=['pymodbus', 'serial', 'websocket', 'tkinter'],
     hookspath=[],
     hooksconfig={},

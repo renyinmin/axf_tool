@@ -69,6 +69,7 @@ class ModbusMemoryClient:
         self.serial_client = None
         self.ws_client = None
         self.connected = False
+        self.last_error = ""
 
         if comm_type == 'serial':
             _ensure_pymodbus()
@@ -175,17 +176,20 @@ class ModbusMemoryClient:
 
     def connect(self) -> bool:
         """连接到Modbus设备"""
+        self.last_error = ""
         try:
             if self.comm_type == 'serial' and self.serial_client:
                 self.connected = self.serial_client.connect()
                 return self.connected
             elif self.comm_type == 'websocket' and self.ws_client:
                 self.connected = self.ws_client.connect()
+                self.last_error = self.ws_client.last_error
                 return self.connected
             else:
                 print(f"连接失败: 无效的通信类型 {self.comm_type}")
                 return False
         except Exception as e:
+            self.last_error = str(e)
             print(f"连接失败: {e}")
             self.connected = False
             return False

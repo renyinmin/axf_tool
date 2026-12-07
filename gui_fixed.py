@@ -71,6 +71,8 @@ class FixedModbusGUI:
     """更简单稳定的Modbus AXF工具GUI"""
 
     CONFIG_FILE = "config_fixed.json"
+    DEVICE_TYPES = {"采集器": "H3PLUS", "EMS": "X7"}
+    DEVICE_TYPE_LABELS = {device_id: label for label, device_id in DEVICE_TYPES.items()}
 
     def __init__(self, root):
         self.root = root
@@ -144,6 +146,7 @@ class FixedModbusGUI:
             "port": "COM3",
             "baudrate": 9600,
             "slave_id": 1,
+            "ems_address": 1,
             "timeout": 1.0,
             "variable_history": [],
             "comm_type": "serial",
@@ -200,12 +203,12 @@ class FixedModbusGUI:
 
         ttk.Label(comm_type_frame, text="通信方式:").pack(side=tk.LEFT)
         self.comm_type_var = tk.StringVar(value=self.config.get("comm_type", "serial"))
-        comm_combo = ttk.Combobox(comm_type_frame, textvariable=self.comm_type_var, width=12)
-        comm_combo.pack(side=tk.LEFT, padx=5)
-        comm_combo['values'] = ['serial', 'websocket']
-        comm_combo.bind('<<ComboboxSelected>>', self._on_comm_type_changed)
+        self.comm_combo = ttk.Combobox(comm_type_frame, textvariable=self.comm_type_var,
+                                       width=12, state="readonly", values=('serial', 'websocket'))
+        self.comm_combo.pack(side=tk.LEFT, padx=5)
+        self.comm_combo.bind('<<ComboboxSelected>>', self._on_comm_type_changed)
 
-        ttk.Label(comm_type_frame, text="从站地址:").pack(side=tk.LEFT, padx=(20, 0))
+        ttk.Label(comm_type_frame, text="Modbus 地址:").pack(side=tk.LEFT, padx=(20, 0))
         self.slave_id_var = tk.StringVar(value=str(self.config.get("slave_id", 1)))
         self.slave_id_spinbox = ttk.Spinbox(
             comm_type_frame,
@@ -215,6 +218,13 @@ class FixedModbusGUI:
             width=6
         )
         self.slave_id_spinbox.pack(side=tk.LEFT, padx=5)
+
+        self.ems_address_frame = ttk.Frame(comm_type_frame)
+        ttk.Label(self.ems_address_frame, text="EMS 地址:").pack(side=tk.LEFT)
+        self.ems_address_var = tk.StringVar(value=str(self.config.get("ems_address", 1)))
+        self.ems_address_spinbox = ttk.Spinbox(self.ems_address_frame, from_=1, to=247,
+                                              textvariable=self.ems_address_var, width=6)
+        self.ems_address_spinbox.pack(side=tk.LEFT, padx=5)
 
         # 串口设置
         self.serial_frame = ttk.Frame(conn_frame)
@@ -249,17 +259,18 @@ class FixedModbusGUI:
         server_combo.bind('<<ComboboxSelected>>', self._on_server_changed)
 
         ttk.Label(self.ws_frame, text="设备类型:").grid(row=0, column=2, sticky=tk.W, pady=5, padx=(20,0))
-        self.device_type_var = tk.StringVar(value=self.config.get("device_type", "H3PLUS"))
-        device_type_combo = ttk.Combobox(self.ws_frame, textvariable=self.device_type_var, width=10)
-        device_type_combo.grid(row=0, column=3, padx=5, pady=5, sticky=tk.W)
-        device_type_combo['values'] = ['H3PLUS', 'X7']
-        device_type_combo.bind('<<ComboboxSelected>>', self._on_device_type_changed)
+        device_type = self.config.get("device_type", "H3PLUS")
+        self.device_type_var = tk.StringVar(value=self.DEVICE_TYPE_LABELS.get(device_type, "采集器"))
+        self.device_type_combo = ttk.Combobox(self.ws_frame, textvariable=self.device_type_var,
+                                              width=10, state="readonly", values=tuple(self.DEVICE_TYPES))
+        self.device_type_combo.grid(row=0, column=3, padx=5, pady=5, sticky=tk.W)
+        self.device_type_combo.bind('<<ComboboxSelected>>', self._on_device_type_changed)
 
         # SN 历史（按设备类型分别保存）
         self.ws_sn_history = self.config.get("ws_sn_history", {"H3PLUS": [], "X7": []})
         if not isinstance(self.ws_sn_history, dict):
             self.ws_sn_history = {"H3PLUS": [], "X7": []}
-        current_device = self.device_type_var.get()
+        current_device = self._device_type_id()
         sn_default = self.config.get("ws_sn", self.ws_sn_history.get(current_device, [""])[0] if self.ws_sn_history.get(current_device) else "60HPB02054CA999")
 
         ttk.Label(self.ws_frame, text="SN:").grid(row=0, column=4, sticky=tk.W, pady=5, padx=(20,0))
@@ -1538,6 +1549,19 @@ class FixedModbusGUI:
         elif comm_type == 'websocket':
             self.serial_frame.grid_forget()
             self.ws_frame.grid(row=1, column=0, columnspan=6, sticky=tk.W+tk.E, pady=5)
+        self._update_ems_address_visibility()
+
+    def _device_type_id(self):
+        return self.DEVICE_TYPES[self.device_type_var.get()]
+
+    def _uses_ems_address(self):
+        return self.comm_type_var.get() == 'websocket' and self._device_type_id() == 'X7'
+
+    def _update_ems_address_visibility(self):
+        if self._uses_ems_address():
+            self.ems_address_frame.pack(side=tk.LEFT, padx=(15, 0))
+        else:
+            self.ems_address_frame.pack_forget()
 
     def _on_server_changed(self, event):
         """服务器选择改变事件"""
@@ -1564,7 +1588,7 @@ class FixedModbusGUI:
 
     def _on_device_type_changed(self, event):
         """设备类型选择改变事件"""
-        device_type = self.device_type_var.get()
+        device_type = self._device_type_id()
         self.config["device_type"] = device_type
         self._save_config()
         # 切换设备类型时，更新 SN 下拉列表
@@ -1572,19 +1596,18 @@ class FixedModbusGUI:
         self.ws_sn_combo['values'] = sn_list
         if sn_list:
             self.ws_sn_var.set(sn_list[0])
-        if self.modbus_client and hasattr(self.modbus_client, 'ws_client') and self.modbus_client.ws_client:
-            self.modbus_client.ws_client.device_type = device_type
-        self._update_status(f"设备类型: {device_type}")
+        self._update_ems_address_visibility()
+        self._update_status(f"设备类型: {self.device_type_var.get()}")
 
     def _update_sn_combo_values(self):
         """初始化SN下拉框值"""
-        device_type = self.device_type_var.get()
+        device_type = self._device_type_id()
         sn_list = self.ws_sn_history.get(device_type, [])
         self.ws_sn_combo['values'] = sn_list
 
     def _save_sn_to_history(self, sn):
         """保存SN到当前设备类型的历史记录（最多10条）"""
-        device_type = self.device_type_var.get()
+        device_type = self._device_type_id()
         if device_type not in self.ws_sn_history:
             self.ws_sn_history[device_type] = []
         sn_list = self.ws_sn_history[device_type]
@@ -1597,6 +1620,24 @@ class FixedModbusGUI:
         self.ws_sn_combo['values'] = self.ws_sn_history[device_type]
         self._save_config()
 
+    @staticmethod
+    def _parse_comm_address(value):
+        value = value.strip()
+        if not value.isdecimal():
+            raise ValueError
+        address = int(value, 10)
+        if not 1 <= address <= 247:
+            raise ValueError
+        return address
+
+    def _set_connection_inputs_locked(self, locked):
+        spinbox_state = tk.DISABLED if locked else tk.NORMAL
+        self.slave_id_spinbox.config(state=spinbox_state)
+        self.ems_address_spinbox.config(state=spinbox_state)
+        combo_state = tk.DISABLED if locked else "readonly"
+        self.device_type_combo.config(state=combo_state)
+        self.comm_combo.config(state=combo_state)
+
     def _toggle_connection(self):
         """连接/断开连接"""
         if hasattr(self.modbus_client, 'connected') and self.modbus_client.connected:
@@ -1604,7 +1645,7 @@ class FixedModbusGUI:
             self.modbus_client.disconnect()
             self.connect_btn.config(text="🔌 连接", bg="#2196F3")
             self.conn_status.config(text="● 未连接", fg="#F44336")
-            self.slave_id_spinbox.config(state=tk.NORMAL)
+            self._set_connection_inputs_locked(False)
             self._stop_auto_read()
             self._update_status("已断开连接")
         else:
@@ -1612,19 +1653,26 @@ class FixedModbusGUI:
             comm_type = self.comm_type_var.get()
 
             try:
-                slave_id = int(self.slave_id_var.get().strip())
-            except (TypeError, ValueError):
-                messagebox.showerror("参数错误", "Modbus从站地址必须是1～247之间的整数")
+                slave_id = self._parse_comm_address(self.slave_id_var.get())
+            except ValueError:
+                messagebox.showerror("参数错误", "Modbus 地址必须是 1～247 之间的整数")
                 self.slave_id_spinbox.focus_set()
                 return
-            if not 1 <= slave_id <= 247:
-                messagebox.showerror("参数错误", "Modbus从站地址必须在1～247之间")
-                self.slave_id_spinbox.focus_set()
-                return
+
+            ems_address = None
+            if self._uses_ems_address():
+                try:
+                    ems_address = self._parse_comm_address(self.ems_address_var.get())
+                except ValueError:
+                    messagebox.showerror("参数错误", "EMS 地址必须是 1～247 之间的整数")
+                    self.ems_address_spinbox.focus_set()
+                    return
 
             # 保存配置
             self.config["comm_type"] = comm_type
             self.config["slave_id"] = slave_id
+            if ems_address is not None:
+                self.config["ems_address"] = ems_address
             if comm_type == 'serial':
                 port_full = self.port_var.get().strip()
                 port = port_full.split(' - ')[0] if ' - ' in port_full else port_full
@@ -1659,14 +1707,15 @@ class FixedModbusGUI:
                         self.modbus_client.ws_client.set_connection_params(
                             sn=self.ws_sn_var.get(),
                             server_type=self.server_var.get(),
-                            device_type=self.device_type_var.get()
+                            device_type=self._device_type_id(),
+                            ems_address=ems_address
                         )
             except Exception as e:
                 messagebox.showerror("错误", f"创建客户端失败: {e}")
                 return
 
             # 连接
-            self.slave_id_spinbox.config(state=tk.DISABLED)
+            self._set_connection_inputs_locked(True)
             self.connect_btn.config(state=tk.DISABLED, text="连接中...", bg="#90A4AE")
             self.conn_status.config(text="◉ 连接中...", fg="#FF9800")
 
@@ -1676,7 +1725,8 @@ class FixedModbusGUI:
                     if connected:
                         self._queue_update(self._connection_success, comm_type)
                     else:
-                        self._queue_update(self._connection_failed, "连接失败")
+                        self._queue_update(self._connection_failed,
+                                           self.modbus_client.last_error or "连接失败")
                 except Exception as e:
                     self._queue_update(self._connection_failed, str(e))
 
@@ -1690,15 +1740,18 @@ class FixedModbusGUI:
             port_full = self.port_var.get().strip()
             port_display = port_full.split(' - ')[1] if ' - ' in port_full else port_full
             port = port_full.split(' - ')[0] if ' - ' in port_full else port_full
-            self._update_status(f"已连接到 {port}，从站地址 {self.slave_id_var.get()}")
-            self._log_result(f"已连接到串口: {port_display}，从站地址: {self.slave_id_var.get()}")
+            self._update_status(f"已连接到 {port}，Modbus 地址 {self.slave_id_var.get()}")
+            self._log_result(f"已连接到串口: {port_display}，Modbus 地址: {self.slave_id_var.get()}")
         elif comm_type == 'websocket':
-            self._update_status(f"已连接到 WebSocket 服务器，从站地址 {self.slave_id_var.get()}")
+            status = f"已连接到 WebSocket 服务器，Modbus 地址 {self.slave_id_var.get()}"
+            if self._uses_ems_address():
+                status += f"，EMS 地址 {self.ems_address_var.get()}"
+            self._update_status(status)
 
     def _connection_failed(self, error_msg):
         """连接失败"""
         self.connect_btn.config(state=tk.NORMAL, text="连接")
-        self.slave_id_spinbox.config(state=tk.NORMAL)
+        self._set_connection_inputs_locked(False)
         self.conn_status.config(text="未连接", foreground="red")
         self._update_status(f"连接失败: {error_msg}")
         self._log_result(f"连接失败: {error_msg}")
@@ -1716,12 +1769,11 @@ class FixedModbusGUI:
             self.root.after_cancel(self._curve_redraw_job)
         if self.modbus_client and hasattr(self.modbus_client, 'connected'):
             self.modbus_client.disconnect()
-        try:
-            slave_id = int(self.slave_id_var.get().strip())
-            if 1 <= slave_id <= 247:
-                self.config["slave_id"] = slave_id
-        except (TypeError, ValueError):
-            pass
+        for key, var in (("slave_id", self.slave_id_var), ("ems_address", self.ems_address_var)):
+            try:
+                self.config[key] = self._parse_comm_address(var.get())
+            except ValueError:
+                pass
         self._save_config()
         self.root.destroy()
 

@@ -46,12 +46,14 @@ class WebSocketClient:
         self.running = False
         self.connected = False
         self.listening = False
+        self.last_error = ""
 
         self.server_type = "测试服"
         self.ws_url = self.SERVERS[self.server_type]
         self.token = self.DEFAULT_TOKENS[self.server_type]
         self.sn = self.DEFAULT_SN
         self.device_type = "H3PLUS"  # H3PLUS 或 X7
+        self.ems_address = 1
 
         self._reconnect_count = 0
         self._auto_reconnect = True
@@ -62,8 +64,13 @@ class WebSocketClient:
         self._device_offline = False
         self.packet_callback = packet_callback
 
-    def set_connection_params(self, ws_url=None, token=None, sn=None, server_type=None, device_type=None):
+    def set_connection_params(self, ws_url=None, token=None, sn=None, server_type=None,
+                              device_type=None, ems_address=None):
         """设置连接参数"""
+        if ems_address is not None:
+            if type(ems_address) is not int or not 1 <= ems_address <= 247:
+                raise ValueError("EMS 地址必须是 1～247 之间的整数")
+            self.ems_address = ems_address
         if ws_url:
             self.ws_url = ws_url
         if server_type:
@@ -87,6 +94,7 @@ class WebSocketClient:
     def connect(self, ws_url=None, token=None, sn=None):
         """建立WebSocket连接"""
         self.set_connection_params(ws_url, token, sn)
+        self.last_error = ""
         
         try:
             self.running = True
@@ -114,10 +122,15 @@ class WebSocketClient:
                 print(f'WebSocket已连接: {self.ws_url}')
                 return True
             else:
+                if not self.last_error:
+                    self.last_error = "WebSocket连接超时"
                 print('WebSocket连接超时')
+                self.disconnect()
                 return False
                 
         except Exception as e:
+            self.last_error = str(e)
+            self.disconnect()
             print(f'WebSocket连接失败: {str(e)}')
             return False
     
@@ -146,6 +159,7 @@ class WebSocketClient:
             try:
                 self.ws.run_forever()
             except Exception as e:
+                self.last_error = str(e)
                 print(f"[WebSocket] 运行错误: {e}")
             
             if self.running and self._auto_reconnect:
@@ -216,6 +230,7 @@ class WebSocketClient:
     def _on_error(self, ws, error):
         """WebSocket错误回调"""
         error_str = str(error)
+        self.last_error = error_str
         print(f"[WebSocket] 错误: {error_str}")
     
     def _on_close(self, ws, close_status_code, close_msg):
@@ -468,10 +483,10 @@ class WebSocketClient:
         构建WebSocket数据帧
         帧格式：
         - 帧头：2字节，固定为 0x7F 0x7F
-        - 功能码：1字节，H3PLUS为0x11，X7为0x12
+        - 功能码：1字节，读取用 0x11，写入用 0x12
         - 请求序列：4字节
-        - 数据长度：2字节，modbus数据长度
-        - X7额外字节：00 01
+        - 数据长度：2字节，Modbus 数据长度，EMS 另计地址的 2 字节
+        - EMS 地址：仅 X7 请求包含，2 字节大端序
         - 指令数据：modbus数据
         - 校验：2字节，从功能码到指令数据的CRC16
         - 帧尾：2字节，固定为 0xF7 0xF7
@@ -496,12 +511,11 @@ class WebSocketClient:
             frame.append(0x96)
             frame.append(0xD1)
 
-            data_len = len(modbus_data) + 2  # X7需要加2字节的00 01
+            data_len = len(modbus_data) + 2
             frame.append((data_len >> 8) & 0xFF)
             frame.append(data_len & 0xFF)
 
-            frame.append(0x00)
-            frame.append(0x01)
+            frame.extend(self.ems_address.to_bytes(2, "big"))
         else:
             frame.append(0x4D)
             frame.append(0x64)
